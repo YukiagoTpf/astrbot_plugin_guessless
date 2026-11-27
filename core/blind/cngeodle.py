@@ -1,8 +1,7 @@
-"""盲猜中国地点：猜一个地级市（北上广深猜区），对比省份、方位、人口、面积、GDP、线级。
+"""盲猜中国地点：猜一个地级行政区或省辖县级市（北上广深猜区），对比省份、方位、人口、面积、GDP、线级。
 
-Wikidata 里的地级行政区、直辖市、省辖县级市、神农架林区和北上广深的区都能猜。出题的是地级市（含副省级市）、直辖市、
-省辖县级市、两个林区（神农架林区、大兴安岭地区）和北上广深的区，北上广深整个市不出题（cn_data.SPLIT），
-别的自治州、地区、盟也不出；不分大众小众，
+Wikidata 里的地级行政区、直辖市、省辖县级市、神农架林区和北上广深的区都能猜。出题的是所有地级行政区（地级市含副省级市、
+自治州、地区、盟）、直辖市、省辖县级市、神农架林区和北上广深的区，北上广深整个市不出题（cn_data.SPLIT）；不分大众小众，
 每道题一样容易抽到。GDP 和线级 Wikidata 上没有，手写在 core/cn_data.py，缺这两样的不出题。名胜从 5A 景区里挑，查不到就只少这一条提示，一小时后再查。
 三沙市不出、不认（geo.CN_EXCLUDE）。
 """
@@ -18,11 +17,10 @@ from .. import cn_data, geo
 from ..entries import assign_names, scrub, usable_names
 from .base import Blind, away, blank, entry, here, num, ratio, same, size, tiered
 
-VERSION = "forest-v1"  # 选题、条目格式、提示规则（CN_SIGHT_BLOCK）、cn_data 改了就换个名字，题库重建
+VERSION = "prefectures-v1"  # 选题、条目格式、提示规则（CN_SIGHT_BLOCK）、cn_data 改了就换个名字，题库重建
 COLUMNS = ("省份", "方位", "人口", "面积", "GDP", "线级")
-CLUES = ("区号", "车牌", "附近", "名胜", "首字")
-LEVELS = ("地级市", "副省级市", "直辖市", "省辖县级市", "林区")  # 出题的级别，再加上北上广深的区
-FOREST = ("大兴安岭地区",)  # 地区里只出它：和神农架一样是林区，群友要的
+CLUES = ("附近", "名胜", "首字")
+LEVELS = ("地级市", "副省级市", "直辖市", "自治州", "地区", "盟", "省辖县级市", "林区")  # 出题的级别，再加上北上广深的区
 # 不在线级榜上的：北上广深的区、省辖县级市、神农架林区，线级格直接写是哪一类
 UNRANKED = {"市辖区": "区县", "省辖县级市": "省辖县级市", "林区": "林区"}
 NEAR_KM = 100  # 相距这么近以内（东部挨着的两个市多在这个距离），方位格标黄
@@ -163,21 +161,20 @@ async def build(bank) -> None:
     # 缺 GDP、线级的不出题（胡杨河市只查到第七师合在一起的 GDP），表里空一格太好猜
     pool = [
         k for k in order if k in places and attrs[k]["gdp"] and attrs[k]["tier"]
-        and (k in districts or (units[k]["level"] in LEVELS and k not in split) or units[k]["zh"] in FOREST)
+        and (k in districts or (units[k]["level"] in LEVELS and k not in split))
     ]
     entries = []
     for k in pool:
-        m, a, c = units[k], attrs[k], city[k]
-        # 附近：离得最近的三个里挑浏览量最高的两个，比只给最近的两个好认。地级市在地级行政区里挑；
+        m, a = units[k], attrs[k]
+        # 附近：离得最近的三个里挑浏览量最高的两个，比只给最近的两个好认。地级行政区在地级行政区里挑；
         # 区在区和别的市里挑（不算自己的市）；省辖县级市、林区在地级行政区和别的省辖县级市里挑（仙桃、潜江、天门挨着）
         group = units if k in districts else prefs if k in prefs else {**prefs, **counties}
         around = [n for n in group if n not in (k, m.get("city"))]
         near = sorted((geo.distance([[units[n]["lat"], units[n]["lng"]]], [m["lat"], m["lng"]]), n) for n in around)
         near = sorted((n for _, n in near[:3]), key=lambda n: -fame[n])[:2]
         words = [n for n in names[k] if not n.isascii()]
-        # 区号、车牌按市给：区的和市的一样，有的区在 Wikidata 上没填
         hints = [
-            ["区号", c["dial"]], ["车牌", "、".join(c["plates"][:2])], ["附近", "、".join(titles[n] for n in near)],
+            ["附近", "、".join(titles[n] for n in near)],
             ["名胜", cn_sight_hint((sights or {}).get(k, []), words, titles[k])],
         ]
         if k in districts:
@@ -190,6 +187,6 @@ async def build(bank) -> None:
 
 
 MODE = Blind(
-    cat="cngeodle", command="盲猜中国地点", desc="不给图，猜一个地级市（北上广深猜区）看省份、方位、GDP 等对比",
+    cat="cngeodle", command="盲猜中国地点", desc="不给图，猜一个地级行政区或省辖县级市（北上广深猜区）看省份、方位、GDP 等对比",
     header="地方", columns=COLUMNS, clues=CLUES, row=row, build=build, settings=(VERSION,), exact=True,
 )

@@ -121,6 +121,7 @@ class Round:
     opener: str = ""  # 等级按开题人选，答对时按实际答题人升档
     solo: str = ""  # 替换局只认开题人的局内消息
     solo_name: str = ""
+    followup: str = ""  # 替换局答对后自动续开的原本请求的题型
     swapping: bool = False  # 求助换题期间忽略局内消息，指令照常处理
     last_help: float = 0.0
     last_hint: float = 0.0
@@ -165,6 +166,7 @@ class GuessPlugin(Star):
         progress = load_json(self.data_dir / "jpword_levels.json") or {}
         self.jpword_levels: dict[str, int] = progress.get("levels", {})
         self.jpword_cooldowns: dict[str, float] = progress.get("cooldowns", {})
+        self.jpword_triggered: dict[str, float] = progress.get("triggered", {})
         self.paused: set[str] = set(load_json(self.data_dir / "paused.json") or [])
         # 群号 -> 最近一小时内开题的时间戳，所有猜题共用一个额度；存盘是为了重启不清零
         self.quota: dict[str, list[float]] = load_json(self.data_dir / "quota.json") or {}
@@ -645,9 +647,13 @@ class GuessPlugin(Star):
             return
         # 地点类按「说的是哪个地方」判，「几内亚」不算「赤道几内亚」；萝卜同理；其他题型按答案的各种说法判
         if (key == rnd.key) if self.bank.places.get(cat) or cat in BY_KEY else is_correct(text, rnd.cands):
+            followup = rnd.followup if rnd.category == "jpword" and rnd.solo else ""
             chain = self._finish(gid, rnd, uid, event.get_sender_name())
             if chain:
                 yield event.chain_result(chain)
+                if followup:
+                    async for r in self._start(event, followup, allow_swap=False, followup=True):
+                        yield r
             event.stop_event()
             return
         # 闲聊、说的不是任何一道题的答案，不算次数
@@ -688,7 +694,7 @@ class GuessPlugin(Star):
             event.stop_event()
 
     @active_user
-    async def _start(self, event: AstrMessageEvent, cat: str):
+    async def _start(self, event: AstrMessageEvent, cat: str, *, allow_swap: bool = True, followup: bool = False):
         """开题。听歌猜番除了卡片还要另发一条语音，所以这里是生成器，可能产出两条消息。
         bot 管理员（AstrBot 的 admins_id，不是群主、群管理员）不受宵禁和每小时额度限制，开的题也不占额度；
         暂停、一个群同时一道、题库没建好照样拦。"""
@@ -697,21 +703,24 @@ class GuessPlugin(Star):
             yield event.plain_result(say("group_only"))
             return
         if cat in OFFLINE:
-            yield event.plain_result(say("offline"))
+            if not followup:
+                yield event.plain_result(say("offline"))
             return
         if gid in self.paused:
-            yield event.plain_result(say("paused"))
+            if not followup:
+                yield event.plain_result(say("paused"))
             return
         admin = event.is_admin()
         if not admin and (curfew := self._curfew(gid)):
             yield event.plain_result(say("curfew", start=curfew[0], end=curfew[1]))
             return
         if cur := self.rounds.get(gid):
-            if cur.entry is None:
-                yield event.plain_result(say("preparing"))
-            else:
-                yield event.plain_result(say("busy_endless" if cur.endless else "busy", kind=MODES[cur.category],
-                                             name=cur.solo_name or say("solo_opener"), left=cur.left()))
+            if not followup:
+                if cur.entry is None:
+                    yield event.plain_result(say("preparing"))
+                else:
+                    yield event.plain_result(say("busy_endless" if cur.endless else "busy", kind=MODES[cur.category],
+                                                 name=cur.solo_name or say("solo_opener"), left=cur.left()))
             return
         # 先检查额度，替换题免费也不能在额度用完后开题。
         if not admin:
@@ -719,12 +728,13 @@ class GuessPlugin(Star):
             if limit and used >= limit and self.bonus.get(gid, 0) <= 0:
                 yield event.plain_result(self._quota_full(gid))
                 return
-        endless = self._jpword_swap(event, cat)
-        if endless:
-            cat = "jpword"
         if cat != "member" and not self.bank.ready(cat):
             yield event.plain_result(say("not_ready", kind=MODES[cat], status=self.bank.status[cat]))
             return
+        origin = cat
+        endless = allow_swap and self._jpword_swap(event, cat)
+        if endless:
+            cat = "jpword"
         paid = "" if admin or endless else self._quota_take(gid)  # 空串：不占额度，没出成也不用退
         if not admin and not endless and not paid:
             yield event.plain_result(self._quota_full(gid))
@@ -735,6 +745,7 @@ class GuessPlugin(Star):
             cat, event.unified_msg_origin, paid=paid, endless=endless,
             solo=event.get_sender_id() if endless else "",
             solo_name=(event.get_sender_name() or say("solo_opener")) if endless else "",
+            followup=origin if endless else "",
             opener=str(event.get_sender_id()),
             level=self._jpword_level(str(event.get_sender_id())) if cat == "jpword" else 0,
         )
@@ -761,17 +772,23 @@ class GuessPlugin(Star):
             rnd.deadline = time.monotonic() + seconds
             rnd.timer = asyncio.create_task(self._expire(gid, rnd, seconds))
         self._rounds_save()
+        if rnd.endless and rnd.solo:
+            self.jpword_triggered[str(rnd.solo)] = time.time()
+            self._jpword_save()
         for i, chain in enumerate(self._question(rnd)):
             if rnd.endless and i == 0:
-                chain.insert(0, Comp.Plain(say("jpword_swapped", name=rnd.solo_name)))
+                chain.insert(0, Comp.Plain(say("jpword_swapped", name=rnd.solo_name, origin=MODES[rnd.followup])))
+            elif followup and i == 0:
+                chain.insert(0, Comp.Plain(say("jpword_followup", kind=MODES[cat])))
             yield event.chain_result(chain)
 
     def _jpword_swap(self, event: AstrMessageEvent, cat: str) -> bool:
         """名单内的人按配置范围替换，默认覆盖所有可开题型；直接猜日语仍是普通限时局。"""
+        uid = str(event.get_sender_id())
         modes = self.config.get("jpword_trigger_modes") or ["any"]
         return (
-            not self._jpword_cooling(event) and cat != "jpword"
-            and str(event.get_sender_id()) in {str(uid) for uid in self.config.get("jpword_trigger_uids", [])}
+            not self._jpword_cooling(event) and not self._jpword_trigger_cooling(uid) and cat != "jpword"
+            and uid in {str(x) for x in self.config.get("jpword_trigger_uids", [])}
             and ("any" in modes or cat in modes)
             and self.bank.ready("jpword")
             and random.random() < self.config.get("jpword_trigger_rate", 0.5)
@@ -784,7 +801,8 @@ class GuessPlugin(Star):
         rnd.swapping = True
         try:
             fresh = Round(rnd.category, rnd.umo, endless=rnd.endless, solo=rnd.solo,
-                          solo_name=rnd.solo_name, paid=rnd.paid, level=rnd.level, opener=rnd.opener)
+                          solo_name=rnd.solo_name, followup=rnd.followup,
+                          paid=rnd.paid, level=rnd.level, opener=rnd.opener)
             if not await self._prepare(fresh, previous=rnd):
                 raise RuntimeError("未能准备新题")
             fresh.cands = candidates(fresh.entry["names"])
@@ -1026,7 +1044,8 @@ class GuessPlugin(Star):
             gid: {"umo": rnd.umo, "category": rnd.category, "answer": rnd.entry["answer"], "paid": rnd.paid,
                   **({"level": rnd.level, "opener": rnd.opener} if rnd.category == "jpword" else {}),
                   **({"endless": True} if rnd.endless else {}),
-                  **({"solo": rnd.solo, "solo_name": rnd.solo_name} if rnd.solo else {})}
+                  **({"solo": rnd.solo, "solo_name": rnd.solo_name} if rnd.solo else {}),
+                  **({"followup": rnd.followup} if rnd.followup else {})}
             for gid, rnd in self.rounds.items() if rnd.entry
         })
 
@@ -1303,8 +1322,15 @@ class GuessPlugin(Star):
 
     def _jpword_save(self) -> None:
         save_json(self.data_dir / "jpword_levels.json", {
-            "levels": self.jpword_levels, "cooldowns": self.jpword_cooldowns,
+            "levels": self.jpword_levels, "cooldowns": self.jpword_cooldowns, "triggered": self.jpword_triggered,
         })
+
+    def _jpword_trigger_cooling(self, uid: str) -> bool:
+        interval = max(0, int(self.config.get("jpword_trigger_cooldown_seconds", 600)))
+        if not interval:
+            return False
+        last = self.jpword_triggered.get(uid, 0)
+        return bool(last and time.time() - last < interval)
 
     def _jpword_cooling(self, event: AstrMessageEvent) -> bool:
         uid = str(event.get_sender_id())

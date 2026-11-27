@@ -13,7 +13,6 @@ import io
 import json
 import math
 import random
-import re
 import zipfile
 
 import aiohttp
@@ -423,7 +422,7 @@ async def fetch_cn_counties(session: aiohttp.ClientSession) -> dict[str, dict]:
 
 
 async def _cn_facts(session: aiohttp.ClientSession, keys: list[str]) -> dict[str, dict]:
-    """中国行政区的资料：{Wikidata ID: {zh, pop, area, lat, lng, wiki, plates, dial}}。plates 是车牌代码，dial 是长途区号。
+    """中国行政区的资料：{Wikidata ID: {zh, pop, area, lat, lng, wiki}}。
     人口取首选的、最新的一条（多是 2020 年七普）。缺坐标、人口、中文名的不要。"""
     qid = lambda r, k="x": r[k]["value"].rsplit("/", 1)[-1]  # noqa: E731
     found: dict[str, dict] = {k: {} for k in keys}
@@ -441,13 +440,6 @@ async def _cn_facts(session: aiohttp.ClientSession, keys: list[str]) -> dict[str
         rec = found[qid(r)]
         rec["area"] = max(rec.get("area", 0.0), float(r.get("area", {}).get("value") or 0) / 1e6)
         rec["coord"] = rec.get("coord") or r.get("coord", {}).get("value", "")
-    for r in await _sparql(session, f"""SELECT ?x ?plate ?dial WHERE {{ VALUES ?x {{ {values} }}
-      OPTIONAL {{ ?x wdt:P395 ?plate }} OPTIONAL {{ ?x wdt:P473 ?dial }} }}"""):
-        rec = found[qid(r)]
-        if plate := r.get("plate", {}).get("value", "").strip():
-            rec.setdefault("plates", set()).add(plate)
-        if dial := "".join(c for c in r.get("dial", {}).get("value", "") if c.isdigit()).removeprefix("86"):
-            rec["dial"] = rec.get("dial") or "0" + dial.lstrip("0")
     for r in await _sparql(session, f"""SELECT ?x ?title WHERE {{ VALUES ?x {{ {values} }}
       ?page schema:about ?x ; schema:isPartOf <https://zh.wikipedia.org/> ; schema:name ?title }}"""):
         found[qid(r)]["wiki"] = r["title"]["value"]
@@ -459,17 +451,9 @@ async def _cn_facts(session: aiohttp.ClientSession, keys: list[str]) -> dict[str
         lng, lat = (float(x) for x in rec["coord"].removeprefix("Point(").removesuffix(")").split())
         out[key] = {
             "zh": labels[key], "pop": pops[key][2], "area": rec.get("area", 0.0), "lat": round(lat, 4),
-            "lng": round(lng, 4), "wiki": rec.get("wiki", ""), "plates": _plates(rec.get("plates", set())),
-            "dial": rec.get("dial", ""),
+            "lng": round(lng, 4), "wiki": rec.get("wiki", ""),
         }
     return out
-
-
-def _plates(raw: set[str]) -> list[str]:
-    """车牌代码规整成「津A」「渝B」：重庆写成一条「渝 A, B, C」，天津拆成「津A」「B」「C」……一个字母一条，
-    字头取有字头的那条。"""
-    head = next((found[0] for v in sorted(raw) if (found := re.match(r"[\u4e00-\u9fff]", v))), "")
-    return sorted({head + letter for v in raw for letter in re.findall("[A-Z]", v)}) if head else []
 
 
 async def fetch_cn_scenic(session: aiohttp.ClientSession) -> list[dict]:
